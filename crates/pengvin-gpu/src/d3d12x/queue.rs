@@ -1,5 +1,6 @@
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use crate::fast_hash::FastMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
@@ -242,8 +243,8 @@ struct Line {
 
 #[derive(Default)]
 struct Order {
-    lines: HashMap<usize, Line>,
-    marks: HashMap<u64, Vec<Mark>>,
+    lines: FastMap<usize, Line>,
+    marks: FastMap<u64, Vec<Mark>>,
     mappings: Barriers,
     given: u64,
     gpu_waits: Vec<(VkSemaphore, u64)>,
@@ -444,17 +445,159 @@ impl Order {
         SEEN.call_once(|| tracing::error!(dropped, "a memory wait the card runs is sent while page-mapping copies hold later work: they stop holding it until the wait finishes, since that work may write the value the card waits for"));
     }
 
-    fn rider(&mut self, key: usize) -> Option<(fence::FenceRef, VkSemaphore, u64)> {
-        let line = self.lines.get(&key)?;
-        let next = line.ops.front()?;
-        if !matches!(next.op, Op::Signal { .. }) || !next.waits.is_empty() || next.hold.is_some() || !self.mappings.passed(next.after) {
-            return None;
+    /// RADV splits a submission past 192 command buffers (`sends.rs:52`).
+    const MAX_COALESCED_CMDS: usize = 192;
+
+    fn can_coalesce_execute(
+        &self,
+        next: &Pending,
+        head_mark: Option<crate::frame::PresentMark>,
+        cur_cmds: usize,
+        has_readback: impl Fn(&[VkCommandBuffer]) -> bool,
+    ) -> bool {
+        let Op::Execute(next_cmds) = &next.op else {
+            return false;
+        };
+        let marks_ok = match (head_mark, next.mark) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        next.waits.is_empty()
+            && next.hold.is_none()
+            && next.barrier.is_none()
+            && !next.dependencies.gpu_wait
+            && self.mappings.passed(next.after)
+            && !self.held_for_apply(next)
+            && marks_ok
+            && cur_cmds.saturating_add(next_cmds.len()) <= Self::MAX_COALESCED_CMDS
+            && (next_cmds.is_empty() || !has_readback(next_cmds))
+    }
+
+    #[inline]
+    fn can_ride_signal(&self, next: &Pending) -> bool {
+        matches!(next.op, Op::Signal { .. })
+            && next.waits.is_empty()
+            && next.hold.is_none()
+            && next.barrier.is_none()
+            && self.mappings.passed(next.after)
+    }
+
+    fn other_line_waits_on(&self, key: usize, sem: VkSemaphore) -> bool {
+        self.lines.iter().any(|(&other, line)| {
+            other != key
+                && line.ops.iter().any(|op| op.waits.iter().any(|w| w.sem == sem))
+        })
+    }
+
+    /// Folds consecutive ready, wait-free `Op::Execute` ops behind the popped head on the same
+    /// queue line so they share one `vkQueueSubmit2` call without reordering any dependency.
+    /// Also folds across intervening rideable `Op::Signal`s (`Execute A -> Signal S -> Execute B`)
+    /// into `riders` when no other line waits on `S` and `B` itself is coalescable (so `B` does
+    /// not wait on `S`). Returns `(folded_ops, folded_non_empty_marked_ops)`.
+    #[allow(clippy::too_many_arguments)]
+    fn coalesce_executes(
+        &mut self,
+        key: usize,
+        cmds: &mut Vec<VkCommandBuffer>,
+        marks: &mut Vec<sync::Marked>,
+        mark: &mut Option<crate::frame::PresentMark>,
+        feed: &mut sync::QueuedFeed,
+        riders: &mut SmallVec<[(fence::FenceRef, VkSemaphore, u64); 4]>,
+        has_readback: impl Fn(&[VkCommandBuffer]) -> bool,
+    ) -> (usize, u64) {
+        let mut folded = 0usize;
+        let mut folded_marks = 0u64;
+        loop {
+            let sig_run = {
+                let Some(line) = self.lines.get(&key) else {
+                    break;
+                };
+                let Some(front) = line.ops.front() else {
+                    break;
+                };
+                if matches!(front.op, Op::Execute(_)) {
+                    if !self.can_coalesce_execute(front, *mark, cmds.len(), &has_readback) {
+                        break;
+                    }
+                    0usize
+                } else {
+                    let mut run = 0usize;
+                    let mut ok = true;
+                    while let Some(item) = line.ops.get(run) {
+                        if !self.can_ride_signal(item) {
+                            break;
+                        }
+                        if let Op::Signal { sem, .. } = item.op
+                            && self.other_line_waits_on(key, sem)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        run += 1;
+                    }
+                    if !ok || run == 0 {
+                        break;
+                    }
+                    let Some(after) = line.ops.get(run) else {
+                        break;
+                    };
+                    if !self.can_coalesce_execute(after, *mark, cmds.len(), &has_readback) {
+                        break;
+                    }
+                    run
+                }
+            };
+
+            for _ in 0..sig_run {
+                let Some(rider) = self.lines.get_mut(&key).and_then(|l| l.ops.pop_front()) else {
+                    break;
+                };
+                released_stand(&rider);
+                if let Op::Signal { fence, sem, value } = rider.op {
+                    riders.push((fence, sem, value));
+                }
+            }
+
+            let Some(next) = self.lines.get_mut(&key).and_then(|l| l.ops.pop_front()) else {
+                break;
+            };
+            released_stand(&next);
+            let was_non_empty = !cmds.is_empty();
+            let mut next_non_empty = false;
+            if let Op::Execute(next_cmds) = next.op {
+                next_non_empty = !next_cmds.is_empty();
+                cmds.extend(next_cmds);
+            }
+            if !next.dependencies.marks.is_empty() {
+                marks.extend_from_slice(&next.dependencies.marks);
+            }
+            match (*mark, next.mark) {
+                (None, Some(m)) => *mark = Some(m),
+                (Some(_), Some(_)) if was_non_empty && next_non_empty => folded_marks += 1,
+                _ => {}
+            }
+            // Never promote `None` back to `Some` if an earlier batch broke feed continuity.
+            feed.given = feed.given.map(|_| next.given);
+            folded += 1;
         }
-        let rider = self.lines.get_mut(&key)?.ops.pop_front()?;
-        match rider.op {
-            Op::Signal { fence, sem, value } => Some((fence, sem, value)),
-            _ => None,
+        (folded, folded_marks)
+    }
+
+    fn riders(&mut self, key: usize) -> SmallVec<[(fence::FenceRef, VkSemaphore, u64); 4]> {
+        let mut out = SmallVec::new();
+        while let Some(next) = self.lines.get(&key).and_then(|l| l.ops.front()) {
+            if !self.can_ride_signal(next) {
+                break;
+            }
+            let Some(rider) = self.lines.get_mut(&key).and_then(|l| l.ops.pop_front()) else {
+                break;
+            };
+            released_stand(&rider);
+            if let Op::Signal { fence, sem, value } = rider.op {
+                out.push((fence, sem, value));
+            }
         }
+        out
     }
 
     fn held_for_apply(&self, pending: &Pending) -> bool {
@@ -595,6 +738,125 @@ fn enqueue(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) {
     enqueue_all(q, SmallVec::from_buf([Pending::new(waits, None, op)]));
 }
 
+const MICRO_BATCH_WINDOW: Duration = Duration::from_micros(150);
+const MICRO_BATCH_MAX_OPS: usize = 8;
+const MICRO_BATCH_MAX_CMDS: usize = Order::MAX_COALESCED_CMDS;
+
+struct FlushState {
+    deadline: Option<Instant>,
+}
+
+static FLUSH_STATE: Mutex<FlushState> = Mutex::new(FlushState { deadline: None });
+static FLUSH_CV: Condvar = Condvar::new();
+
+fn ensure_flusher() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        start_drain();
+        let spawned = crate::host_thread::spawn(
+            pengvin_linux::thread::Class::Present,
+            "pengvin-qflush",
+            || {
+                crate::topology::pin_background_worker();
+                loop {
+                    {
+                        let mut st = FLUSH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            match st.deadline {
+                                None => st = FLUSH_CV.wait(st).unwrap_or_else(|e| e.into_inner()),
+                                Some(at) => {
+                                    let now = Instant::now();
+                                    if now >= at {
+                                        st.deadline = None;
+                                        break;
+                                    }
+                                    let (next, _) = FLUSH_CV
+                                        .wait_timeout(st, at - now)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st = next;
+                                }
+                            }
+                        }
+                    }
+                    // Delegate to `pengvin-drain` so `Op::Present` / PE DLL code always runs on
+                    // one dedicated thread with its own valid TEB (`gs:[0x10]`).
+                    wake_drain();
+                }
+            },
+        );
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "the queue flusher thread did not start: deferred submits rely on other drains");
+        }
+    });
+}
+
+fn arm_flusher() {
+    ensure_flusher();
+    let notify = {
+        let mut st = FLUSH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.deadline.is_none() {
+            st.deadline = Some(Instant::now() + MICRO_BATCH_WINDOW);
+            true
+        } else {
+            false
+        }
+    };
+    if notify {
+        FLUSH_CV.notify_one();
+    }
+}
+
+fn clear_flusher() {
+    let mut st = FLUSH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.deadline = None;
+}
+
+pub(crate) fn flush_now() {
+    clear_flusher();
+    drain(order());
+}
+
+/// Returns whether a queue line should be drained synchronously right now rather than
+/// waiting up to `MICRO_BATCH_WINDOW` (`150 µs`) for consecutive `Execute`/`Signal` ops.
+fn line_should_flush_now(
+    line: Option<&Line>,
+    dma_lane: bool,
+    has_readback: impl Fn(&[VkCommandBuffer]) -> bool,
+) -> bool {
+    if dma_lane {
+        return true;
+    }
+    let Some(line) = line else {
+        return true;
+    };
+    if line.ops.len() >= MICRO_BATCH_MAX_OPS {
+        return true;
+    }
+    let mut cmds_total = 0usize;
+    for item in &line.ops {
+        if item.barrier.is_some() || !ready(&item.waits) {
+            return true;
+        }
+        match &item.op {
+            Op::Present(..) | Op::Mappings(..) => return true,
+            Op::Execute(cmds) => {
+                if item.dependencies.gpu_wait
+                    || item.hold.is_some()
+                    || (!cmds.is_empty() && has_readback(cmds))
+                {
+                    return true;
+                }
+                cmds_total = cmds_total.saturating_add(cmds.len());
+                if cmds_total >= MICRO_BATCH_MAX_CMDS {
+                    return true;
+                }
+            }
+            Op::Signal { .. } => {}
+        }
+    }
+    false
+}
+
 fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
     for item in &mut pending {
         if let Op::Execute(cmds) = &item.op
@@ -604,9 +866,16 @@ fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
         }
     }
     let key = q as *const CommandQueue as usize;
+    let dma = backend::get().is_some_and(|vk| vk.lane_is_dma(q.lane));
     let mut order = order();
     take_in(&mut order, key, q.lane, pending);
-    drain(order);
+    let flush = line_should_flush_now(order.lines.get(&key), dma, super::readback::recorded_on);
+    if flush {
+        drain(order);
+    } else {
+        drop(order);
+        arm_flusher();
+    }
 }
 
 fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterator<Item = Pending>) {
@@ -755,27 +1024,53 @@ fn drain(mut order: OrderGuard) {
                 };
                 match op {
                     Op::Execute(cmds) if cmds.is_empty() && points.is_empty() && staged.is_none() => {}
-                    Op::Execute(cmds) => {
-                        let sync::Dependencies { marks, gpu_wait: has_gpu_wait } = dependencies;
+                    Op::Execute(mut cmds) => {
+                        let sync::Dependencies { mut marks, gpu_wait: has_gpu_wait } = dependencies;
+                        let mut mark = mark;
                         // A DMA lane may send a retile flush after the lists (`flush_after_dma`),
                         // which a `Signal` of its own waits for and one in the lists' batch would not;
                         // an A8 copy's record can fail before the send.
-                        let queued = order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. }));
                         let dma = backend::get().is_some_and(|vk| vk.lane_is_dma(lane));
                         let readback = super::readback::recorded_on(&cmds);
                         if readback || has_gpu_wait || staged.is_some() {
                             feed.given = None;
                         }
-                        let rider = if may_ride(staged.is_some(), dma, readback) {
-                            order.rider(key)
-                        } else {
-                            None
-                        };
-                        super::sends::behind(queued, rider.is_some());
+                        let can_batch = may_ride(staged.is_some(), dma, readback);
+                        let mut riders = SmallVec::<[(fence::FenceRef, VkSemaphore, u64); 4]>::new();
+                        let mut folded_marks = 0u64;
+                        if can_batch && !has_gpu_wait {
+                            let (folded, fm) = order.coalesce_executes(
+                                key,
+                                &mut cmds,
+                                &mut marks,
+                                &mut mark,
+                                &mut feed,
+                                &mut riders,
+                                super::readback::recorded_on,
+                            );
+                            folded_marks = fm;
+                            if folded != 0 {
+                                COALESCED_EXECUTES.fetch_add(folded as u64, Ordering::Relaxed);
+                            }
+                        }
+                        if folded_marks != 0
+                            && let Some(m) = mark
+                        {
+                            crate::frame::settle_coalesced_title_submission(m, folded_marks);
+                        }
+                        let queued = !riders.is_empty()
+                            || order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. }));
+                        if can_batch {
+                            riders.extend(order.riders(key));
+                        }
+                        if riders.len() > 1 {
+                            COALESCED_SIGNALS.fetch_add((riders.len() - 1) as u64, Ordering::Relaxed);
+                        }
+                        super::sends::behind(queued, !riders.is_empty());
                         let send = |order| {
                             let mut point = None;
                             let mut order = unlocked_submit(order, key, lane, Some(given), || {
-                                point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref(), mark, feed);
+                                point = execute_now(lane, &cmds, &points, wait_fences, staged, &riders, mark, feed);
                             });
                             if let Some(point) = point {
                                 order.sent(point, &marks);
@@ -1255,6 +1550,25 @@ fn may_ride(a8_copy: bool, dma_lane: bool, readback: bool) -> bool {
     !a8_copy && !dma_lane && !readback
 }
 
+static COALESCED_EXECUTES: AtomicU64 = AtomicU64::new(0);
+static COALESCED_SIGNALS: AtomicU64 = AtomicU64::new(0);
+
+/// Deduplicates timeline semaphore signals for a single `vkQueueSubmit2` call
+/// (`VUID-VkSubmitInfo2-semaphore-03882`), keeping the highest value per semaphore.
+fn dedup_timeline_signals<'a>(
+    riders: impl IntoIterator<Item = &'a (fence::FenceRef, VkSemaphore, u64)>,
+) -> SmallVec<[(VkSemaphore, u64); 4]> {
+    let mut signals = SmallVec::<[(VkSemaphore, u64); 4]>::new();
+    for &(_, sem, value) in riders {
+        if let Some(existing) = signals.iter_mut().find(|(s, _)| *s == sem) {
+            existing.1 = existing.1.max(value);
+        } else {
+            signals.push((sem, value));
+        }
+    }
+    signals
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_now(
     lane: usize,
@@ -1262,7 +1576,7 @@ fn execute_now(
     waits: &[(VkSemaphore, u64)],
     fences: Vec<fence::FenceRef>,
     staged: Option<Arc<list::a8_copy::Copy>>,
-    signal: Option<&(fence::FenceRef, VkSemaphore, u64)>,
+    riders: &[(fence::FenceRef, VkSemaphore, u64)],
     mark: Option<crate::frame::PresentMark>,
     feed: sync::QueuedFeed,
 ) -> Option<(VkSemaphore, u64)> {
@@ -1270,17 +1584,32 @@ fn execute_now(
     crate::um::flush_at_queue_point();
     let a8_copy = staged.is_some();
     let mut fences = fences;
-    fences.extend(signal.map(|(fence, _, _)| fence::FenceRef::new(fence.this())));
-    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)), mark, feed);
-    match (&sent, signal) {
-        (Ok(_), Some((fence, _, value))) => fence.mark_submitted(*value),
-        (Err(_), Some((fence, sem, value))) => {
-            if let Ok(point) = signal_now(lane, &[], *sem, *value) {
+    for (fence, _, _) in riders {
+        fences.push(fence::FenceRef::new(fence.this()));
+    }
+    let signals = dedup_timeline_signals(riders);
+    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, &signals, mark, feed);
+    match &sent {
+        Ok(_) => {
+            for (fence, _, value) in riders {
                 fence.mark_submitted(*value);
-                fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point);
             }
         }
-        _ => {}
+        Err(_) => {
+            for &(sem, value) in &signals {
+                if let Ok(point) = signal_now(lane, &[], sem, value) {
+                    let matching: Vec<_> = riders
+                        .iter()
+                        .filter(|(_, s, _)| *s == sem)
+                        .map(|(fence, _, v)| {
+                            fence.mark_submitted(*v);
+                            fence::FenceRef::new(fence.this())
+                        })
+                        .collect();
+                    fence::track_submitted_fences(matching, point);
+                }
+            }
+        }
     }
     if let Err(res) = sent {
         tracing::error!(res, lane, "vkQueueSubmit2 failed in ExecuteCommandLists");
@@ -1479,6 +1808,9 @@ extern "win64" fn wait(this: This, fence_ptr: This, value: u64) -> HRESULT {
     if fence_ptr.is_null() {
         return E_INVALIDARG;
     }
+    // Flush any deferred micro-batched Execute/Signal ops before recording a cross-queue
+    // wait so the producer fence signal is always submitted first (deadlock-free).
+    flush_now();
     let q = queue(this);
     if let Some(sem) = fence::semaphore(fence_ptr) {
         let mut waits = q.pending_waits.lock().unwrap_or_else(|e| e.into_inner());
@@ -1880,29 +2212,209 @@ mod tests {
         let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
         let mut order = Order::default();
 
-        order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1]))]));
-        let rider = order.rider(1).expect("the signal rides");
-        assert_eq!((rider.1, rider.2), (9, 5));
+        order.lines.insert(
+            1,
+            line(vec![
+                Pending::new(Vec::new(), None, signal_op(&object, 5)),
+                Pending::new(Vec::new(), None, signal_op(&object, 8)),
+                Pending::new(Vec::new(), None, Op::Execute(vec![1])),
+            ]),
+        );
+        let riders = order.riders(1);
+        assert_eq!(riders.len(), 2, "both consecutive unblocked signals ride");
+        assert_eq!((riders[0].1, riders[0].2), (9, 5));
+        assert_eq!((riders[1].1, riders[1].2), (9, 8));
+        let deduped = dedup_timeline_signals(&riders);
+        assert_eq!(deduped.as_slice(), &[(9, 8)], "VUID-03882: same timeline semaphore signaled once at max value");
         assert_eq!(order.lines[&1].ops.len(), 1);
-        assert!(order.rider(1).is_none());
-        drop(rider);
+        assert!(order.riders(1).is_empty());
+        drop(riders);
 
         let waits = vec![FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 3, value: 1 }];
         order.lines.insert(2, line(vec![Pending::new(waits, None, signal_op(&object, 6))]));
-        assert!(order.rider(2).is_none());
+        assert!(order.riders(2).is_empty());
         assert_eq!(order.lines[&2].ops.len(), 1);
 
         let mut behind = Pending::new(Vec::new(), None, signal_op(&object, 7));
         behind.after = 4;
         order.mappings.unapplied.insert(4);
         order.lines.insert(3, line(vec![behind]));
-        assert!(order.rider(3).is_none());
+        assert!(order.riders(3).is_empty());
         order.mappings.unapplied.clear();
-        assert!(order.rider(3).is_some());
+        assert_eq!(order.riders(3).len(), 1);
 
-        assert!(order.rider(9).is_none());
+        assert!(order.riders(9).is_empty());
         order.lines.clear();
         assert_eq!(crate::object::refs(&raw const object), 1);
+    }
+
+    #[test]
+    fn line_should_flush_now_flushes_on_barriers_caps_and_defers_small_execute_signal() {
+        let object = crate::object::Object::new(&RIDER_TABLE);
+        let make_line = |ops: Vec<Pending>| Line {
+            lane: 0,
+            ops: ops.into(),
+            busy: false,
+            in_flight_given: None,
+        };
+
+        // Small unblocked Execute + trailing Signal defer so riders() folds them together.
+        let mut l = make_line(vec![Pending::new(Vec::new(), None, Op::Execute(vec![1, 2]))]);
+        assert!(!line_should_flush_now(Some(&l), false, |_| false));
+        l.ops.push_back(Pending::new(Vec::new(), None, signal_op(&object, 1)));
+        assert!(!line_should_flush_now(Some(&l), false, |_| false));
+
+        // DMA lane, readback, gpu_wait, and barrier always flush immediately.
+        assert!(line_should_flush_now(Some(&l), true, |_| false));
+        assert!(line_should_flush_now(Some(&l), false, |_| true));
+
+        let mut gpu_wait_op = Pending::new(Vec::new(), None, Op::Execute(vec![3]));
+        gpu_wait_op.dependencies.gpu_wait = true;
+        assert!(line_should_flush_now(Some(&make_line(vec![gpu_wait_op])), false, |_| false));
+
+        let mut barrier_op = Pending::new(Vec::new(), None, Op::Execute(vec![4]));
+        barrier_op.barrier = Some(1);
+        assert!(line_should_flush_now(Some(&make_line(vec![barrier_op])), false, |_| false));
+
+        let gate = Gate::new(8, 3, 1, u64::MAX, true).unwrap();
+        let mem_hold_op = Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![5]));
+        assert!(line_should_flush_now(Some(&make_line(vec![mem_hold_op])), false, |_| false));
+
+        // Hitting op count cap or CB count cap flushes immediately.
+        let many_ops: Vec<_> = (0..MICRO_BATCH_MAX_OPS)
+            .map(|i| Pending::new(Vec::new(), None, Op::Execute(vec![i as VkCommandBuffer])))
+            .collect();
+        assert!(line_should_flush_now(Some(&make_line(many_ops)), false, |_| false));
+
+        let many_cmds = Pending::new(Vec::new(), None, Op::Execute(vec![1; MICRO_BATCH_MAX_CMDS]));
+        assert!(line_should_flush_now(Some(&make_line(vec![many_cmds])), false, |_| false));
+    }
+
+    #[test]
+    fn coalesce_executes_folds_ready_batches_and_respects_all_guards() {
+        let exec = |cmds: Vec<VkCommandBuffer>, given: u64| {
+            let mut p = Pending::new(Vec::new(), None, Op::Execute(cmds));
+            p.given = given;
+            p
+        };
+        let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
+
+        let mut order = Order::default();
+        let mut gpu_wait = exec(vec![3], 13);
+        gpu_wait.dependencies.gpu_wait = true;
+        order.lines.insert(1, line(vec![exec(vec![2], 12), gpu_wait]));
+        let mut cmds = vec![1];
+        let mut marks = Vec::new();
+        let mut mark = None;
+        let mut feed = sync::QueuedFeed { given: Some(11), covered: 13 };
+        let mut riders = SmallVec::new();
+        let folded = order.coalesce_executes(1, &mut cmds, &mut marks, &mut mark, &mut feed, &mut riders, |_| false);
+        assert_eq!(folded, (1, 0));
+        assert_eq!(cmds, vec![1, 2]);
+        assert!(riders.is_empty());
+        assert_eq!(feed.given, Some(12), "advances feed.given across folded Execute");
+        assert_eq!(order.lines[&1].ops.len(), 1, "stops before gpu_wait batch");
+
+        // Never promote `feed.given = None` back to `Some`, and stop on unapplied mapping barrier.
+        let mut order2 = Order::default();
+        let mut blocked = exec(vec![6], 23);
+        blocked.after = 9;
+        order2.mappings.unapplied.insert(9);
+        order2.lines.insert(2, line(vec![exec(vec![5], 22), blocked]));
+        let mut cmds2 = vec![4];
+        let mut marks2 = Vec::new();
+        let mut mark2 = None;
+        let mut feed2 = sync::QueuedFeed { given: None, covered: 23 };
+        let mut riders2 = SmallVec::new();
+        let folded2 = order2.coalesce_executes(2, &mut cmds2, &mut marks2, &mut mark2, &mut feed2, &mut riders2, |_| false);
+        assert_eq!(folded2, (1, 0));
+        assert_eq!(feed2.given, None, "must not promote None back to Some");
+        assert_eq!(order2.lines[&2].ops.len(), 1, "stops before unapplied mapping barrier");
+
+        // Respects RADV's 192 command buffer cap, readback guard, and head/next PresentMark guard.
+        let mut order3 = Order::default();
+        order3.lines.insert(3, line(vec![exec((0..100).collect(), 31), exec(vec![200], 32)]));
+        let mut cmds3: Vec<VkCommandBuffer> = (1000..1100).collect();
+        let mut feed3 = sync::QueuedFeed { given: Some(30), covered: 32 };
+        let mut riders3 = SmallVec::new();
+        assert_eq!(order3.coalesce_executes(3, &mut cmds3, &mut Vec::new(), &mut None, &mut feed3, &mut riders3, |_| false), (0, 0));
+        assert_eq!(cmds3.len(), 100);
+        assert_eq!(order3.coalesce_executes(3, &mut cmds3, &mut Vec::new(), &mut None, &mut feed3, &mut riders3, |_| true), (0, 0));
+        let mut single = exec(vec![99], 40);
+        assert!(order3.can_coalesce_execute(&single, None, 1, |_| false));
+        single.mark = crate::frame::present_boundary(1);
+        assert!(order3.can_coalesce_execute(&single, single.mark, 1, |_| false));
+    }
+
+    #[test]
+    fn coalesce_executes_folds_across_unwaited_signals_and_stops_for_cross_queue_waiters() {
+        let object = crate::object::Object::new(&RIDER_TABLE);
+        let exec = |cmds: Vec<VkCommandBuffer>, given: u64| {
+            let mut p = Pending::new(Vec::new(), None, Op::Execute(cmds));
+            p.given = given;
+            p
+        };
+        let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
+
+        // Execute A -> Signal(9, 1) -> Execute B -> Signal(9, 2) -> Execute C folds into [A, B, C] + riders [(9,1), (9,2)].
+        let mut order = Order::default();
+        order.lines.insert(
+            1,
+            line(vec![
+                Pending::new(Vec::new(), None, signal_op(&object, 1)),
+                exec(vec![2], 12),
+                Pending::new(Vec::new(), None, signal_op(&object, 2)),
+                exec(vec![3], 13),
+            ]),
+        );
+        let mut cmds = vec![1];
+        let mut marks = Vec::new();
+        let mut mark = None;
+        let mut feed = sync::QueuedFeed { given: Some(11), covered: 13 };
+        let mut riders = SmallVec::new();
+        let folded = order.coalesce_executes(1, &mut cmds, &mut marks, &mut mark, &mut feed, &mut riders, |_| false);
+        assert_eq!(folded, (2, 0));
+        assert_eq!(cmds, vec![1, 2, 3]);
+        assert_eq!(riders.len(), 2);
+        assert_eq!((riders[0].1, riders[0].2), (9, 1));
+        assert_eq!((riders[1].1, riders[1].2), (9, 2));
+        assert!(order.lines[&1].ops.is_empty());
+
+        // Cross-queue waiter on semaphore 9 must stop folding Execute past Signal(9, ...).
+        let mut order2 = Order::default();
+        let cross_wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 9, value: 1 };
+        order2.lines.insert(
+            1,
+            line(vec![Pending::new(Vec::new(), None, signal_op(&object, 1)), exec(vec![2], 12)]),
+        );
+        order2.lines.insert(2, line(vec![Pending::new(vec![cross_wait], None, Op::Execute(vec![99]))]));
+        let mut cmds2 = vec![1];
+        let mut riders2 = SmallVec::new();
+        let mut feed2 = sync::QueuedFeed { given: Some(11), covered: 12 };
+        let folded2 = order2.coalesce_executes(1, &mut cmds2, &mut Vec::new(), &mut None, &mut feed2, &mut riders2, |_| false);
+        assert_eq!(folded2, (0, 0));
+        assert_eq!(cmds2, vec![1]);
+        assert!(riders2.is_empty(), "left on line for order.riders() to attach to A only");
+        assert_eq!(order2.lines[&1].ops.len(), 2);
+        assert_eq!(order2.riders(1).len(), 1);
+        assert_eq!(order2.lines[&1].ops.len(), 1, "Execute B remains separate");
+
+        // Next Execute waiting on Signal(9, 1) must stop folding.
+        let mut order3 = Order::default();
+        let self_wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 9, value: 1 };
+        order3.lines.insert(
+            1,
+            line(vec![
+                Pending::new(Vec::new(), None, signal_op(&object, 1)),
+                Pending::new(vec![self_wait], None, Op::Execute(vec![2])),
+            ]),
+        );
+        let mut cmds3 = vec![1];
+        let mut riders3 = SmallVec::new();
+        let mut feed3 = sync::QueuedFeed { given: Some(11), covered: 12 };
+        assert_eq!(order3.coalesce_executes(1, &mut cmds3, &mut Vec::new(), &mut None, &mut feed3, &mut riders3, |_| false), (0, 0));
+        assert_eq!(cmds3, vec![1]);
+        assert_eq!(order3.lines[&1].ops.len(), 2);
     }
 
     #[test]
